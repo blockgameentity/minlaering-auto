@@ -187,3 +187,56 @@ func ResolveURL(raw string) (assignmentID, homeworkID int, err error) {
 	}
 	return assignmentID, homeworkID, nil
 }
+
+// BookSection fetches a book chapter section with its exercises and tasks.
+func (c *Client) BookSection(ctx context.Context, bookID, chapterID, sectionID int) (*model.BookSection, error) {
+	path := fmt.Sprintf("/schools/%d/books/%d/chapters/%d/sections/%d",
+		c.creds.SchoolID, bookID, chapterID, sectionID)
+	var out model.BookSection
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// BookRef identifies a book chapter section.
+type BookRef struct {
+	Book, Chapter, Section int
+}
+
+// IsZero reports whether no book section was found.
+func (b BookRef) IsZero() bool { return b.Section == 0 }
+
+// ResolveBookURL recognises book section URLs, both the student-facing app
+// route (https://app.minlaering.dk/bog/42/kapitel/66563/sektion/66565) and the
+// API route (/schools/1281/books/42/chapters/66563/sections/66565). It returns
+// the zero BookRef for anything else.
+func ResolveBookURL(raw string) BookRef {
+	if raw == "" {
+		return BookRef{}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return BookRef{}
+	}
+	var ref BookRef
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		n, err := strconv.Atoi(parts[i+1])
+		if err != nil {
+			continue
+		}
+		switch parts[i] {
+		case "bog", "book", "books":
+			ref.Book = n
+		case "kapitel", "chapter", "chapters":
+			ref.Chapter = n
+		case "sektion", "section", "sections":
+			ref.Section = n
+		}
+	}
+	if ref.Book == 0 || ref.Chapter == 0 || ref.Section == 0 {
+		return BookRef{}
+	}
+	return ref
+}

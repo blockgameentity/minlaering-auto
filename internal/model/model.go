@@ -196,3 +196,18 @@ type Assignment struct {
 	Level    string    `json:"level"`
 	Sections []Section `json:"sections"`
 }
+
+// Ref is a lightweight id/title pair (book, chapter).
+type Ref struct {
+	ID    int    `json:"id"`
+	Title string `json:"title"`
+}
+
+// BookSection is a book chapter section (e.g. "Rhetorical devices") returned by
+// GET /schools/{school}/books/{book}/chapters/{chapter}/sections/{section}.
+// Its child sections are exercises with the same shape as in an assignment.
+type BookSection struct {
+	Section
+	Book    Ref `json:"book"`
+	Chapter Ref `json:"chapter"`
+}

@@ -54,7 +54,7 @@ is used if the first has no usable token. An expired session surfaces as
 ## Usage
 
 ```text
-minlaering-auto [flags] ["<assignment URL>"]
+minlaering-auto [flags] ["<assignment or book section URL>"]
 
   -har string            HAR archive or directory of .har files (default: cwd)
   -url string            e.g. https://app.minlaering.dk/opgavesaet/208?homeworkId=430896
@@ -88,6 +88,9 @@ minlaering-auto -list "https://app.minlaering.dk/opgavesaet/208?homeworkId=43089
 # preview the exact JSON bodies
 minlaering-auto -dry-run "https://app.minlaering.dk/opgavesaet/208?homeworkId=430896"
 
+# a book chapter section (no homework involved)
+minlaering-auto "https://app.minlaering.dk/bog/42/kapitel/66563/sektion/66565"
+
 # the whole homework (both opgavesæt) instead of one assignment
 minlaering-auto -all -homework 430896
 ```
@@ -96,6 +99,10 @@ minlaering-auto -all -homework 430896
 
 1. `GET /schools/{school}/assignments/{id}?homeworkId={hid}` returns the whole
    assignment tree: exercise → question sections → tasks.
+   Book section URLs (`/bog/{book}/kapitel/{chapter}/sektion/{section}`) are
+   read from `GET /schools/{school}/books/{book}/chapters/{chapter}/sections/{section}`
+   instead; its child sections are exercises with the same shape, and answers
+   go to the same `/exercise/.../tasks/{id}/answer` endpoint.
 2. For every task that is not `correct` yet, `internal/solve` derives the answer
    from the configuration the API already sent to the browser — no OCR, no LLM:
 

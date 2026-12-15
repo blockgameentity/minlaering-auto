@@ -117,12 +117,19 @@ func runConfig(cfg config) error {
 	if err != nil {
 		return fmt.Errorf("parse assignment URL: %w", err)
 	}
-	assignmentID := firstNonZero(cfg.assignment, urlAssignment, creds.AssignmentID)
-	homeworkID := firstNonZero(cfg.homework, urlHomework, creds.HomeworkID)
+	book := api.ResolveBookURL(cfg.url)
+	assignmentHint, homeworkHint := creds.AssignmentID, creds.HomeworkID
+	if !book.IsZero() {
+		// A book URL wins over ids remembered from the HAR.
+		assignmentHint, homeworkHint = 0, 0
+	}
+	assignmentID := firstNonZero(cfg.assignment, urlAssignment, assignmentHint)
+	homeworkID := firstNonZero(cfg.homework, urlHomework, homeworkHint)
 
-	if assignmentID == 0 && !cfg.all {
+	if assignmentID == 0 && book.IsZero() && !cfg.all {
 		return errors.New("no assignment id: pass a URL such as " +
-			"https://app.minlaering.dk/opgavesaet/208?homeworkId=430896, or -assignment/-homework, or -all")
+			"https://app.minlaering.dk/opgavesaet/208?homeworkId=430896 or " +
+			"https://app.minlaering.dk/bog/42/kapitel/66563/sektion/66565, or -assignment/-homework, or -all")
 	}
 	if cfg.all && homeworkID == 0 {
 		return errors.New("-all needs a homework id (-homework or ?homeworkId= in the URL)")
@@ -156,20 +163,27 @@ func runConfig(cfg config) error {
 		fmt.Println()
 	}
 
-	ids := []int{assignmentID}
-	if cfg.all {
-		ids, err = homeworkAssignments(ctx, a.client, homeworkID)
+	sources := []source{{assignmentID: assignmentID}}
+	switch {
+	case cfg.all:
+		ids, err := homeworkAssignments(ctx, a.client, homeworkID)
 		if err != nil {
 			return err
 		}
 		if len(ids) == 0 {
 			return fmt.Errorf("homework %d has no assignments", homeworkID)
 		}
+		sources = sources[:0]
+		for _, id := range ids {
+			sources = append(sources, source{assignmentID: id})
+		}
+	case !book.IsZero() && cfg.assignment == 0:
+		sources = []source{{book: book}}
 	}
 
-	reports := make([]report, 0, len(ids))
-	for _, id := range ids {
-		r, err := a.process(ctx, id, homeworkID)
+	reports := make([]report, 0, len(sources))
+	for _, src := range sources {
+		r, err := a.process(ctx, src, homeworkID)
 		if err != nil {
 			return err
 		}
@@ -261,16 +275,58 @@ func homeworkAssignments(ctx context.Context, client *api.Client, homeworkID int
 	return ids, nil
 }
 
-func (a *app) process(ctx context.Context, assignmentID, homeworkID int) (report, error) {
-	assignment, err := a.client.Assignment(ctx, assignmentID, homeworkID)
+// source is one unit of work: an assignment (opgavesæt) or a book chapter section.
+type source struct {
+	assignmentID int
+	book         api.BookRef
+}
+
+func (s source) String() string {
+	if !s.book.IsZero() {
+		return fmt.Sprintf("Book section %d", s.book.Section)
+	}
+	return fmt.Sprintf("Assignment %d", s.assignmentID)
+}
+
+// tree is the fetched task hierarchy of a source.
+type tree struct {
+	title    string
+	subtitle string
+	sections []model.Section
+}
+
+func (a *app) fetch(ctx context.Context, src source, homeworkID int) (tree, error) {
+	if !src.book.IsZero() {
+		b := src.book
+		bs, err := a.client.BookSection(ctx, b.Book, b.Chapter, b.Section)
+		if err != nil {
+			return tree{}, err
+		}
+		sections := bs.Sections
+		if len(bs.Tasks) > 0 {
+			// Tasks directly on the section: keep it as the root so they are seen.
+			sections = []model.Section{bs.Section}
+		}
+		sub := strings.Trim(bs.Book.Title+" › "+bs.Chapter.Title, " ›")
+		return tree{title: bs.Title, subtitle: sub, sections: sections}, nil
+	}
+	as, err := a.client.Assignment(ctx, src.assignmentID, homeworkID)
 	if err != nil {
-		return report{}, fmt.Errorf("fetch assignment %d: %w", assignmentID, err)
+		return tree{}, err
+	}
+	return tree{title: as.Title, subtitle: as.Level + "-level", sections: as.Sections}, nil
+}
+
+func (a *app) process(ctx context.Context, src source, homeworkID int) (report, error) {
+	t, err := a.fetch(ctx, src, homeworkID)
+	if err != nil {
+		return report{}, fmt.Errorf("fetch %s: %w", strings.ToLower(src.String()), err)
 	}
 
-	plans := filterTypes(collect(assignment.Sections, nil, nil), a.cfg.types)
+	plans := filterTypes(collect(t.sections, nil, nil), a.cfg.types)
 	if !a.cfg.jsonOut {
-		fmt.Printf("Assignment %d — %s (%s-level)\n", assignment.ID, assignment.Title, assignment.Level)
-		printSectionLine(assignment.Sections)
+		fmt.Printf("%s — %s (%s)\n", src, t.title, t.subtitle)
+		printSectionLine(t.sections)
 		fmt.Println()
 	}
 
@@ -309,15 +365,15 @@ func (a *app) process(ctx context.Context, assignmentID, homeworkID int) (report
 			}
 		}
 
-		// Re-read the assignment so the next pass sees the real statuses.
-		assignment, err = a.client.Assignment(ctx, assignmentID, homeworkID)
+		// Re-read the tree so the next pass sees the real statuses.
+		t, err = a.fetch(ctx, src, homeworkID)
 		if err != nil {
-			return report{}, fmt.Errorf("re-fetch assignment %d: %w", assignmentID, err)
+			return report{}, fmt.Errorf("re-fetch %s: %w", strings.ToLower(src.String()), err)
 		}
-		plans = collect(assignment.Sections, nil, nil)
+		plans = filterTypes(collect(t.sections, nil, nil), a.cfg.types)
 	}
 
-	return buildReport(assignmentID, homeworkID, assignment.Title, plans), nil
+	return buildReport(src, homeworkID, t.title, plans), nil
 }
 
 // plan pairs a task with its section ancestry; both the exercise and the owning
@@ -401,6 +457,16 @@ func (a *app) textFor(ctx context.Context, p plan) (string, error) {
 	if txt, ok := a.cache[p.task.ID]; ok {
 		return txt, nil
 	}
+	if a.genErr != nil || a.gen == nil {
+		// Without a generator, fall back to the task's own model answer.
+		if sample := essay.SampleAnswer(p.task); sample != "" {
+			if !a.cfg.jsonOut {
+				fmt.Printf("  task %d %-14s using the sample answer (%d words)\n", p.task.ID, p.task.Type.MachineName, essay.Words(sample))
+			}
+			a.cache[p.task.ID] = sample
+			return sample, nil
+		}
+	}
 	if a.genErr != nil {
 		return "", a.genErr
 	}
@@ -433,6 +499,9 @@ func (a *app) describe(p plan) string {
 	}
 	if txt, ok := a.cache[p.task.ID]; ok {
 		return fmt.Sprintf("%d words: %s", essay.Words(txt), truncate(txt, 90))
+	}
+	if sample := essay.SampleAnswer(p.task); sample != "" && (a.genErr != nil || a.gen == nil) {
+		return "sample answer: " + truncate(sample, 90)
 	}
 	if a.genErr != nil {
 		return "needs -essay/-essay-file or an LLM (" + a.genErr.Error() + ")"
@@ -548,16 +617,18 @@ func countSection(s model.Section) (done, total int) {
 }
 
 type report struct {
-	AssignmentID int        `json:"assignment_id"`
-	HomeworkID   int        `json:"homework_id"`
-	Title        string     `json:"title"`
-	Done         int        `json:"done"`
-	Correct      int        `json:"correct"`
-	Total        int        `json:"total"`
-	Points       float64    `json:"points"`
-	Complete     bool       `json:"complete"`
-	Sections     []secStats `json:"sections"`
-	Tasks        []taskStat `json:"tasks"`
+	AssignmentID  int        `json:"assignment_id,omitempty"`
+	BookSectionID int        `json:"book_section_id,omitempty"`
+	Label         string     `json:"-"`
+	HomeworkID    int        `json:"homework_id"`
+	Title         string     `json:"title"`
+	Done          int        `json:"done"`
+	Correct       int        `json:"correct"`
+	Total         int        `json:"total"`
+	Points        float64    `json:"points"`
+	Complete      bool       `json:"complete"`
+	Sections      []secStats `json:"sections"`
+	Tasks         []taskStat `json:"tasks"`
 }
 
 type secStats struct {
@@ -576,8 +647,9 @@ type taskStat struct {
 	Points float64 `json:"points"`
 }
 
-func buildReport(assignmentID, homeworkID int, title string, plans []plan) report {
-	r := report{AssignmentID: assignmentID, HomeworkID: homeworkID, Title: title, Total: len(plans)}
+func buildReport(src source, homeworkID int, title string, plans []plan) report {
+	r := report{AssignmentID: src.assignmentID, BookSectionID: src.book.Section, Label: src.String(),
+		HomeworkID: homeworkID, Title: title, Total: len(plans)}
 	seen := map[int]bool{}
 	for _, p := range plans {
 		r.Tasks = append(r.Tasks, taskStat{
@@ -647,10 +719,10 @@ func emit(reports []report, cfg config) error {
 		fmt.Printf("%-58s %2d/%-2d\n", "tasks completed", r.Done, r.Total)
 		switch {
 		case r.Complete:
-			fmt.Printf("Assignment %d complete: %d task(s) done, %d graded correct, %.2f pts.\n",
-				r.AssignmentID, r.Done, r.Correct, r.Points)
+			fmt.Printf("%s complete: %d task(s) done, %d graded correct, %.2f pts.\n",
+				r.Label, r.Done, r.Correct, r.Points)
 		default:
-			fmt.Printf("Assignment %d: %d task(s) outstanding.\n", r.AssignmentID, r.Total-r.Done)
+			fmt.Printf("%s: %d task(s) outstanding.\n", r.Label, r.Total-r.Done)
 		}
 		fmt.Println()
 	}

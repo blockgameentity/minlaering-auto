@@ -175,3 +175,10 @@ func checklist(text string) []string {
 	}
 	return out
 }
+
+// SampleAnswer returns the model answer some freetext tasks carry in
+// conf.content (book exercises do: "The modal verb expresses willpower ..."),
+// as plain text, or "" when the task has none.
+func SampleAnswer(task model.Task) string {
+	return plain(task.Conf.Content)
+}
